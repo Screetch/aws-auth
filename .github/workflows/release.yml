@@ -1,0 +1,104 @@
+name: release
+
+# Pushing a tag such as v0.1.0 runs the ci workflow, builds one binary per
+# platform and publishes them as a GitHub release.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check that the tag matches the crate version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          if [ "v$version" != "$TAG" ]; then
+            echo "::error::tag $TAG does not match Cargo.toml version $version"
+            exit 1
+          fi
+
+  ci:
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    needs: [version, ci]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Both Mac binaries come from one job: macOS runners are scarce, and
+          # the Intel target cross-compiles fine from Apple Silicon.
+          - name: macos
+            runner: macos-latest
+            targets: aarch64-apple-darwin x86_64-apple-darwin
+          # The oldest Ubuntu image keeps the required glibc version low.
+          - name: linux-x86_64
+            runner: ubuntu-22.04
+            targets: x86_64-unknown-linux-gnu
+          - name: linux-arm64
+            runner: ubuntu-22.04-arm
+            targets: aarch64-unknown-linux-gnu
+    runs-on: ${{ matrix.runner }}
+    env:
+      TARGETS: ${{ matrix.targets }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add $TARGETS
+
+      - name: Build and package
+        run: |
+          host=$(rustc -vV | sed -n 's/^host: //p')
+          for target in $TARGETS; do
+            cargo build --release --locked --target "$target"
+            # Only the binary built for this machine can be executed here.
+            if [ "$target" = "$host" ]; then
+              "./target/$target/release/aws-auth" --version
+            fi
+            tar -czf "aws-auth-$target.tar.gz" -C "target/$target/release" aws-auth
+          done
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: aws-auth-${{ matrix.name }}
+          path: aws-auth-*.tar.gz
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        working-directory: dist
+        run: sha256sum aws-auth-*.tar.gz > sha256sums.txt
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "$TAG" \
+            --generate-notes
