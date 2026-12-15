@@ -67,9 +67,13 @@ jobs:
           host=$(rustc -vV | sed -n 's/^host: //p')
           for target in $TARGETS; do
             cargo build --release --locked --target "$target"
-            # Only the binary built for this machine can be executed here.
+            # The binary built for this machine runs as is, and the Intel Mac
+            # binary runs through Rosetta on Apple Silicon.
             if [ "$target" = "$host" ]; then
               "./target/$target/release/aws-auth" --version
+            elif [ "$target" = x86_64-apple-darwin ] && [ "$host" = aarch64-apple-darwin ]; then
+              arch -x86_64 /usr/bin/true 2>/dev/null || sudo softwareupdate --install-rosetta --agree-to-license
+              arch -x86_64 "./target/$target/release/aws-auth" --version
             fi
             tar -czf "aws-auth-$target.tar.gz" -C "target/$target/release" aws-auth
           done
